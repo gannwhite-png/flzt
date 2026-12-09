@@ -175,3 +175,57 @@ Run #2 `success`（https://github.com/gannwhite-png/flzt/actions/runs/4821884874
 
 最后两步会打两张表到 Job Summary：各任务 outcome，以及 `probe/cloud_status.py` 读到的
 **每个云端键更新到哪一天**。哪一项没落地一眼就能看出来。
+
+---
+
+## 附四：首次真跑（2026-12-09）踩到的四个洞
+
+彩排 1 次（dry）+ 真跑 1 次（23 分 38 秒，run `48224100993`）才全部暴露。都已修，记在这里防复发。
+
+### 1. `python x.py 2>&1 | tail -N` 会吞掉退出码
+
+GitHub 默认的 bash 模板是 `bash -e {0}`，**没有 pipefail**，管道退出码取 `tail` 的 0。
+于是 `gen_etf_index` 抛 `ValueError: min() iterable argument is empty`、`汇总` 照样一行
+`sector … success`，全靠翻日志才发现。修法：
+
+```yaml
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+```
+
+副作用：`N=$(ls etf_share_cache/*.json | wc -l)` 在缓存为空时 `ls` 返 2 → 整个 step 会退出，
+所以这类行统一写成 `… | wc -l || true`。改完 `汇总` 立刻抓到真的失败（`FAIL flowem:failure`）。
+
+### 2. `calendar()` 单源，海外出口拿不到
+
+`gen_etf_share.calendar()` 原来只读新浪 `quotes.sina.cn` 的 jsonp。国内正常（返回
+`var k=([{...}])`），海外出口拿到的是反爬页，没有 `([` 标记 → `RuntimeError: 日历解析失败`
+→ 缓存 0 天 → `gen_etf_index` 跟着崩。
+
+现在按 **新浪 → 腾讯 fqkline → 东财 K 线 → 工作日近似** 四级兜底，每级失败都打印响应片段。
+实测 runner 上前三个源**全不可用**，最终落工作日近似：2000 个工作日里 141 天抓到空目录
+（法定假日，计 `empty` 不写文件），得 1859 个有效交易日。
+
+分母变了会不会影响口径？核过：本机 1901 天样本 `min=681 / max=6784 亿份`、
+锚点 `2026-04-28 = 42.48`；runner 1859 天样本**三个数字完全相同**。窗口从 2021-01-04 起算，
+两边覆盖都完整，所以索引值无偏移。
+
+### 3. 引擎副本停留在 V2.10 三档，把云端降级了
+
+页面 09:41 升到 V2.11 五档（`sector:hist` 383,284 B / `base` 行 7 项），但
+`gha-daily/engine/gen_sector_breadth.py` 还是十天前复制的三档版（`MAS = (20,60,120)`）。
+首次真跑直接覆盖写回：`hist` 383KB → 232KB、`ma` 变 `[20,60,120]`、`base` 行缩成 5 项 ——
+页面五档会只剩三档，实时聚合的槽位索引 `BMA.indexOf(SEC.ma)+1` 还会错位。
+
+**教训：引擎副本必须和页面版本同批升级**，抓取器改了页面口径就要一起推。
+本轮已用 `tools/_push_v211.py --push` 重放 `_sec_dump.json` 恢复（回读逐字节一致、
+`ma=[10,20,30,60,120]`），并把五档版（含环境变量优先的 `cred()`）推上仓库。
+
+### 4. `flow:em` 三个指数全断（未解）
+
+`push2his.eastmoney.com/api/qt/stock/fflow/daykline/get` 对本机出口也返回
+`Remote end closed connection`，三个 secid 依次全挂 → 脚本 `SystemExit`、汇总报红。
+这个键在云端历来就是「缺失」，页面走「em 缺只提示」的降级，不影响其它八项。
+暂按 best effort 保留，等东财松口或改用别的资金流口径再补。
+
