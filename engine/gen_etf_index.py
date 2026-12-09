@@ -72,6 +72,9 @@ def load():
 def build(start='2021-01-04'):
     ser = load()
     days = sorted(ser)
+    if not days:
+        raise SystemExit('etf_share_cache/ 里没有可用样本（0 天），本次跳过。'
+                         '先跑 gen_etf_share.py 把份额缓存补起来。')
     seg = [ser[d] for d in days if d >= start] or list(ser.values())
     lo, hi = min(seg), max(seg)
     idx = {d: (ser[d] - lo) / (hi - lo) * 100 if hi > lo else 0.0 for d in days}
