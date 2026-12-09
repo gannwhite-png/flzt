@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.log
+
+# dry 模式在本地生成的中间产物，不进仓库
+_dry*.json
+_sector_dry*.json
+_sector_dryx.json
+_turn_hist.json
+sector_tree.json
+probe.json
