@@ -1,0 +1,6 @@
+# 全部按 LF 存进仓库：脚本要在 Ubuntu runner 上跑，
+# CRLF 虽然 Python 也能吃，但混进去以后 diff 会很难看。
+* text=auto eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
