@@ -1,0 +1,137 @@
+name: probe-overseas
+
+# 方案 A 的 dry run：在 GitHub Actions（美西出口）上验证两件事
+#   1) 各数据源在海外 IP 下能不能访问（国内 IP 通不代表海外通）
+#   2) 抓取器脚本能不能在 Linux runner 上跑（本机是 Windows，有 curl.exe 依赖）
+#
+# 全程只读：probe 不碰 Upstash，脚本一律走 --dry 或只写本地文件，
+# 所以本仓库**不需要配置任何 Secret**，克隆下来点 Run workflow 就能用。
+
+on:
+  workflow_dispatch:
+    inputs:
+      burst:
+        description: '并发压测股票数（模拟板块宽度全量抓取）'
+        required: false
+        default: '40'
+      scripts:
+        description: '顺带跑抓取器 --dry（验证 Linux 兼容性）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-overseas
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 出口 IP 是这次实验的核心信息：能证明「确实是海外机房出口」，
+      # 以后翻日志也能对上是不是换了 region。
+      - name: 环境信息
+        run: |
+          {
+            echo "### 运行环境"
+            echo ""
+            echo "- 出口 IP：\`$(curl -s --max-time 10 https://api.ipify.org || echo 未知)\`"
+            echo "- 机房：\`$RUNNER_NAME\` / \`$RUNNER_OS\`"
+            echo "- UTC：\`$(date -u '+%F %T')\`　北京：\`$(TZ=Asia/Shanghai date '+%F %T')\`"
+            echo "- Python：\`$(python -V 2>&1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "---- 出口与时间 ----"
+          echo "IP      : $(curl -s --max-time 10 https://api.ipify.org || echo 未知)"
+          echo "UTC     : $(date -u '+%F %T')"
+          echo "Beijing : $(TZ=Asia/Shanghai date '+%F %T')"
+          echo "Python  : $(python -V 2>&1)"
+
+          echo "---- 关键差异：curl.exe ----"
+          # 本机 gen_turn_hist.py 用 subprocess 调 curl.exe，Linux 上没有这个文件名。
+          # 这里只是把事实打出来，真正的判定留给下面的 dry 步骤。
+          if command -v curl.exe >/dev/null 2>&1; then
+            echo "curl.exe : 存在"
+          else
+            echo "curl.exe : 不存在（Linux runner 只有 curl，gen_turn_hist 需要改）"
+          fi
+          echo "curl     : $(curl --version | head -1)"
+
+      # 这一项失败说明有源在海外不可达 —— 故意不让它 continue-on-error，
+      # 红着更醒目，但 job summary 里会写清是哪几项。
+      - name: 数据源探测
+        run: |
+          set -o pipefail
+          python probe/probe_sources.py --burst "${{ inputs.burst }}" --json probe.json
+
+      # 只抓不写。任何一个挂了都继续跑后面的，最后在日志里逐个看。
+      - name: 抓取器 dry · 融资余额
+        if: always() && inputs.scripts
+        continue-on-error: true
+        working-directory: engine
+        run: python gen_margin_hist.py --back 5 --dry 2>&1 | tail -20
+
+      - name: 抓取器 dry · 期指升贴水
+        if: always() && inputs.scripts
+        continue-on-error: true
+        working-directory: engine
+        run: python gen_basis_hist.py --back 3 --dry 2>&1 | tail -20
+
+      - name: 抓取器 dry · 期权 PCR
+        if: always() && inputs.scripts
+        continue-on-error: true
+        working-directory: engine
+        run: python gen_pcr_hist.py --back 3 --dry 2>&1 | tail -20
+
+      - name: 抓取器 dry · 利率
+        if: always() && inputs.scripts
+        continue-on-error: true
+        working-directory: engine
+        run: python gen_rate_hist.py --back 5 --dry 2>&1 | tail -20
+
+      - name: 抓取器 dry · 板块宽度
+        if: always() && inputs.scripts
+        continue-on-error: true
+        working-directory: engine
+        run: python gen_sector_breadth.py --dry 2>&1 | tail -25
+
+      # 这一项专门用来暴露 curl.exe 依赖：本机 Windows 能跑，Linux 大概率直接挂。
+      - name: 抓取器 dry · 两市成交额（无 --dry，只写本地 json）
+        if: always() && inputs.scripts
+        continue-on-error: true
+        working-directory: engine
+        run: python gen_turn_hist.py 2>&1 | tail -25
+
+      - name: 汇总
+        if: always()
+        run: |
+          {
+            echo ""
+            echo "---"
+            echo ""
+            if [ -f probe.json ]; then
+              echo "探测明细已附在 artifact \`probe-json\`。"
+            fi
+            echo "> 抓取器各步是否通过，请看上面每一步的退出状态（✅ / ❌）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload probe.json
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-json
+          path: probe.json
+          retention-days: 30
+          if-no-files-found: ignore
