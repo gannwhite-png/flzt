@@ -41,6 +41,12 @@ on:
 permissions:
   contents: read
 
+# 关键：默认 shell 没有 pipefail，`python x.py 2>&1 | tail -8` 的退出码取的是 tail，
+# 抓取器崩了也照样算 success（首次彩排就是这么把 etf:index 的 ValueError 藏起来的）。
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
 concurrency:
   group: feilong-daily
   cancel-in-progress: false
@@ -180,7 +186,7 @@ jobs:
         working-directory: engine
         timeout-minutes: 25
         run: |
-          N=$(ls etf_share_cache/*.json 2>/dev/null | wc -l)
+          N=$(ls etf_share_cache/*.json 2>/dev/null | wc -l || true)
           echo "缓存里已有 $N 个交易日"
           if [ "${{ inputs.backfill_etf }}" = "true" ] || [ "$N" -lt 1500 ]; then
             echo "→ 回补 2000 个交易日（缓存太薄，本地版有 1901 天）"
@@ -189,7 +195,7 @@ jobs:
             python gen_etf_share.py --days 12 2>&1 | tail -6
           fi
           P="--push"; [ "${{ steps.plan.outputs.dry }}" = "1" ] && P=""
-          echo "缓存现有 $(ls etf_share_cache/*.json 2>/dev/null | wc -l) 个交易日"
+          echo "缓存现有 $(ls etf_share_cache/*.json 2>/dev/null | wc -l || true) 个交易日"
           python gen_etf_index.py $P 2>&1 | tail -8
 
       # 全链路最重的一步：5,208 只 × 363 根日 K，海外出口实测约 12 分钟
