@@ -1,0 +1,95 @@
+name: heartbeat
+
+# 唯一目的：让仓库保持「有活动」，防止 GitHub 在仓库连续 60 天无提交时
+# 自动停用所有 schedule 类型的 workflow（daily-sync 会被静默关掉，页面上
+# 只显示 "This scheduled workflow is disabled"）。
+#
+#   · 不抓数据、不碰 Upstash、不需要任何 secret
+#   · 每月 1 号和 15 号各跑一次 → 最长空窗 30 天，留一倍安全余量
+#   · 只改 HEARTBEAT.md 一个文件，diff 恒为 1 行，不污染仓库
+#   · 顺带检查 daily-sync 是否还活着，被停用就在 Summary 里大声报出来
+#
+# 注意：本 workflow 用 GITHUB_TOKEN 提交，这种提交不会触发其它 workflow，
+# 所以不会连累 daily-sync 多跑一次。
+
+on:
+  schedule:
+    - cron: '23 3 1,15 * *'   # UTC 03:23 = 北京 11:23，避开整点的调度高峰
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 提交 HEARTBEAT.md
+  actions: read     # 读取 workflow 启用状态
+
+concurrency:
+  group: feilong-heartbeat
+  cancel-in-progress: false
+
+jobs:
+  beat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 写心跳时间戳
+        run: |
+          TS=$(date -u '+%Y-%m-%d %H:%M UTC')
+          BJ=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M 北京')
+          EV="${{ github.event_name }}"
+          printf '# 心跳\n\n这个文件只用来产生提交记录，防止 GitHub 在仓库连续 60 天无提交时\n自动停用每天三次的 `daily-sync` 定时任务。内容由 `heartbeat.yml` 自动改写，\n**不要手动编辑，也不要在意它的 git 历史**。\n\n最后心跳：%s（%s），触发方式：%s\n' \
+            "$TS" "$BJ" "$EV" > HEARTBEAT.md
+          cat HEARTBEAT.md
+
+      - name: 提交
+        run: |
+          git config user.name  'flzt-heartbeat'
+          git config user.email 'heartbeat@users.noreply.github.com'
+          git add HEARTBEAT.md
+          if git diff --cached --quiet; then
+            echo '内容无变化，跳过提交（正常情况不会发生，时间戳每次都在变）'
+          else
+            git commit -m "chore(heartbeat): $(date -u '+%Y-%m-%d')"
+            git push
+            echo '已提交'
+          fi
+
+      # 这一步只做体检，失败不影响心跳本身（提交已经在上一 step 完成）
+      - name: 检查 daily-sync 是否还活着
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -s --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            -o /tmp/wf.json
+          python3 - <<'PY'
+          import json, os, sys
+          try:
+              d = json.load(open('/tmp/wf.json'))
+          except Exception as e:
+              print('读取 workflow 列表失败（不影响心跳）：%s' % e)
+              sys.exit(0)
+          rows, bad = [], []
+          for w in d.get('workflows', []):
+              rows.append((w['name'], w['state'], w['path']))
+              if w['state'] != 'active' and w['path'].startswith('.github/workflows/daily'):
+                  bad.append(w['name'])
+          print('| workflow | 状态 | 文件 |')
+          print('|---|---|---|')
+          for n, s, p in rows:
+              print('| %s | %s | %s |' % (n, s, p))
+          if bad:
+              print()
+              print('### 警告：daily-sync 已被停用')
+              print('GitHub 因长期无活动把它关掉了。心跳已提交，但**停用状态不会自动恢复**，')
+              print('需要手动去 Actions 页面点一次 "Enable workflow"，或者到仓库 Settings → Actions 里重新启用。')
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+                  f.write('## 警告：定时任务被停用\n\n被停用：%s\n\n请到 Actions 页面手动 Enable。\n' % ', '.join(bad))
+          else:
+              print()
+              print('daily-sync 状态正常。')
+          PY
