@@ -127,3 +127,51 @@ Run #2 `success`（https://github.com/gannwhite-png/flzt/actions/runs/4821884874
 2. `probe_sources.py` 把含原始 `bytes` 的字典直接 `json.dump` → 改存去掉 `body` 的精简版。
 
 **最终结论：方案 A 可用，无需搬到国内。**
+
+---
+
+## 附三：正式版 `daily.yml`（已就位）
+
+`probe.yml` 只验网络，**真正每天跑的是 `daily.yml`**。
+
+### 触发器
+
+| 批次 | cron（UTC） | 北京 | 任务 |
+|---|---|---|---|
+| morning | `10 1 * * 1-5` | 09:10 | 融资余额 |
+| main | `15 7 * * 1-5` | 15:15 | 成交额 → 升贴水 → PCR → 加仓指数 → **板块宽度** → ETF 资金流 |
+| late | `40 9 * * 1-5` | 17:40 | 指数资金流、利率 |
+
+用 `github.event.schedule` 判断是哪个 cron 触发的，所以三个时刻共用一个 workflow，
+不必建三个；串行执行是刻意的——并行打新浪/东财/同花顺必被限流。
+
+### 必填 Secrets
+
+`Settings → Secrets and variables → Actions`：
+
+- `UPSTASH_REDIS_REST_URL`
+- `UPSTASH_REDIS_REST_TOKEN`
+
+抓取器的 `cred()` 环境变量优先，所以**脚本里不需要任何硬编码密钥**。
+
+### 手动触发
+
+`Run workflow` 有三个输入：
+
+- `only`：`all` / `morning` / `main` / `late`（补跑某一批）
+- `dry`：只抓不写云端（**首次上线先用它跑一遍**）
+- `backfill_etf`：强制回补 ETF 份额缓存
+
+### 两个容易踩的点
+
+1. **ETF 份额缓存要跨 run 保留**。`gen_etf_index` 只读本地 `etf_share_cache/`（1901 个交易日、39MB），
+   全新 runner 上是空的 → 指数会从 750 天缩成 12 天。所以 workflow 用 `actions/cache`
+   存这个目录；缓存薄于 1500 天时自动 `--days 2000` 回补一次。
+2. **成交额要额外合并**。`gen_turn_hist.py` 只产本地 `_turn_hist.json`，本机是
+   `scheduler._turn_chain` 替它写云端；Actions 里没有 scheduler，所以加了 `engine/merge_turn.py`
+   （口径与 `_turn_chain` 逐行一致：按日期去重、留 250 行、不足 60 行拒绝写入）。
+
+### 跑完看什么
+
+最后两步会打两张表到 Job Summary：各任务 outcome，以及 `probe/cloud_status.py` 读到的
+**每个云端键更新到哪一天**。哪一项没落地一眼就能看出来。
