@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """申万行业宽度日档（一级 / 二级）→ Upstash `sector:hist` + `sector:base` + `sector:stk:{code}`。
 
-口径：某个行业在某一天的宽度 = 该行业成分股中「当日收盘价 > 当日 MA20」的只数 ÷ 有 MA20 的只数 × 100。
-  · MA20 用**不复权**日 K 的收盘价算（与涨跌停日档同一套取数通道，避免复权造成的假穿越）
-  · 上市不满 20 个交易日的票没有 MA20，不进分母（与参考口径一致：元件 61 只 / 站上 60 只 = 100%）
+口径：某个行业在某一天的宽度 = 该行业成分股中「当日收盘价 > 当日 MAk」的只数 ÷ 有 MAk 的只数 × 100。
+  · MA 共五档 **10 / 20 / 30 / 60 / 120**，都用**不复权**日 K 的收盘价算（与涨跌停日档同一套取数通道，避免复权造成的假穿越）
+  · 上市不满 k 个交易日的票没有 MAk，不进该档分母（与参考口径一致：元件 61 只 / 站上 60 只 = 100%）
   · 剔除北交所（新浪 hs_a 不含），与涨跌停、市场广度口径统一
 
 行业分类来自东财数据中心 RPT_F10_CORETHEME_BOARDTYPE（BOARD_TYPE='行业'），
@@ -11,19 +11,23 @@
 只取一二级，缓存 7 天（分类一年才调一次），用 --refresh-tree 强制刷新。
 
 四个键的定位都是**缓存**，不是唯一数据源：
-  sector:hist        {v,ma:[20,60,120],days:[60],l1:[[名,w20,n20,w60,n60,w120,n120]],
-                      l2:[[代码,名,父,w20,n20,w60,n60,w120,n120]]}   约 180KB（三档，近 60 天全量含只数）
-  sector:histx       {v,ma:[20,60,120],days:[240],l1:[[名,w20,w60,w120]]}   约 110KB
+  sector:hist        {v,ma:[10,20,30,60,120],days:[60],
+                      l1:[[名,w10,n10,w20,n20,w30,n30,w60,n60,w120,n120]],
+                      l2:[[代码,名,父,w10,n10,w20,n20,w30,n30,w60,n60,w120,n120]]}
+                     约 380KB（五档，近 60 天全量含只数）
+  sector:histx       {v,ma:[10,20,30,60,120],days:[240],l1:[[名,w10,w20,w30,w60,w120]]}   约 190KB
                      长窗（近 120 / 240 天）只存**一级宽度**：二级热力图本来就只画 20 列，
                      存长窗是白占 400KB 和带宽，所以故意不给
-  sector:base        {v,ma:[20,60,120],day,s:[[代码,前19日和,前59日和,前119日和,二级代码]]}
-                     盘中算实时宽度用（MA20 站上 ⟺ 现价×19 > 前19日和，60/120 同理）
+  sector:base        {v,ma:[10,20,30,60,120],day,
+                      s:[[代码,前9日和,前19日和,前29日和,前59日和,前119日和,二级代码]]}
+                     盘中算实时宽度用（MAk 站上 ⟺ 现价×(k−1) > 前 (k−1) 日和，各档同理）
   sector:stk:{c2}    {v,d:[363],s:[[代码,名,[收盘×100 ..]]]}  二级个股明细，点开才拉
                      （363 根 = 240 天长窗 + MA120 的 119 根预热 + 冗余）
 
 用法：
   python tools/gen_sector_breadth.py --dry              只抓 30 只看口径，不写云端
   python tools/gen_sector_breadth.py                    全量并写入
+  python tools/gen_sector_breadth.py --dump x.json      全量跑完只落本地 JSON（不写云端，用于离线预览 / 先看体积）
   python tools/gen_sector_breadth.py --no-stk           不写 128 个个股明细键（只写 hist/base）
   python tools/gen_sector_breadth.py --refresh-tree     强制刷新行业分类缓存
   python tools/gen_sector_breadth.py --days 60 --workers 6
@@ -69,7 +73,8 @@ def jsonp_arr(raw):
 
 
 def cred():
-    # _FL_LOCAL_CRED (green build)：优先本机服务，没有才回退读 index.html
+    # CI（GitHub Actions）走环境变量 —— 仓库里既没有 index.html，也不该放密钥；
+    # 本机没有这两个变量时才回退读 index.html 的 SYNC 块。
     _u = (os.environ.get('UPSTASH_REDIS_REST_URL') or os.environ.get('UPSTASH_URL') or '').strip()
     _t = (os.environ.get('UPSTASH_REDIS_REST_TOKEN') or os.environ.get('UPSTASH_TOKEN') or '').strip()
     if _u and _t:
@@ -210,6 +215,9 @@ def r1(x):
 def main():
     dry = '--dry' in sys.argv
     no_stk = '--no-stk' in sys.argv
+    dump = None
+    if '--dump' in sys.argv:
+        dump = sys.argv[sys.argv.index('--dump') + 1]
     want = 240
     if '--days' in sys.argv:
         want = int(sys.argv[sys.argv.index('--days') + 1])
@@ -221,9 +229,9 @@ def main():
     stocks = tree['stocks']
     if dry:
         stocks = stocks[:30]
-    # 三档均线：20 / 60 / 120（MA200 已下线，预热从 199 根降到 119 根，抓取快约 20%）
-    MAS = (20, 60, 120)
-    nbar = want + max(MAS) - 1 + 4   # 最长一条要往前多看 119 根，再留 4 根冗余（三档共用一次抓取）
+    # 五档均线：10 / 20 / 30 / 60 / 120（最长仍是 120，预热根数与三档时相同，抓取不变慢）
+    MAS = (10, 20, 30, 60, 120)
+    nbar = want + max(MAS) - 1 + 4   # 最长一条要往前多看 119 根，再留 4 根冗余（五档共用一次抓取）
 
     print('抓 %d 只个股日 K（%d 根，并发 %d）…' % (len(stocks), nbar, workers), flush=True)
     closes = {}
@@ -252,16 +260,17 @@ def main():
     print('交易日轴 %s ~ %s（%d 天），成功 %d 失败 %d，%.0fs'
           % (days[0], days[-1], len(days), got, fail, time.time() - t0), flush=True)
 
-    # 逐股算「站上 MA20 / MA60 / MA120」的布尔序列（只记 want 天窗口内的位置）
-    # 三条均线共用同一次抓取：nbar 已经按最长那条预热，短周期只是顺便算出来
+    # 逐股算「站上 MA10 / MA20 / MA30 / MA60 / MA120」的布尔序列（只记 want 天窗口内的位置）
+    # 五条均线共用同一次抓取：nbar 已经按最长那条预热，短周期只是顺便算出来
+    NT = len(MAS)
     def zero():
-        return [[[0, 0], [0, 0], [0, 0]] for _ in days]
+        return [[[0, 0] for _ in range(NT)] for _ in days]
     l1w = dict((k, zero()) for k in set(s['l1'] for s in stocks))
     l2w = dict((k, zero()) for k in set(s['l2'] for s in stocks))
     base = []
     for s in stocks:
         bars = closes.get(s['c'])
-        if not bars or len(bars) < 20:
+        if not bars or len(bars) < min(MAS):
             continue
         cs = [c for _, c in bars]
         pre = [0.0]
@@ -269,7 +278,7 @@ def main():
             pre.append(pre[-1] + c)
         a1 = l1w[s['l1']]
         a2 = l2w[s['l2']]
-        for i in range(19, len(bars)):
+        for i in range(min(MAS) - 1, len(bars)):
             j = dset.get(bars[i][0])
             if j is None:
                 continue
@@ -282,37 +291,38 @@ def main():
                 a1[j][t][1] += 1
                 a2[j][t][0] += up
                 a2[j][t][1] += 1
-        # 盘中实时用：末日前 19 / 59 / 119 日收盘和 + 所属二级代码（页面据此现场聚合）
+        # 盘中实时用：末日前 (k−1) 日收盘和（五档各一份）+ 所属二级代码（页面据此现场聚合）
         n = len(cs)
         def ssum(k):
             return round(pre[n] - pre[n - k], 2) if n >= k else None
-        base.append([s['c'], ssum(MAS[0] - 1), ssum(MAS[1] - 1), ssum(MAS[2] - 1), s['c2']])
+        base.append([s['c']] + [ssum(k - 1) for k in MAS] + [s['c2']])
 
     def wser(pairs, t):
         return [r1(p[t][0] * 100.0 / p[t][1]) if p[t][1] else None for p in pairs]
     def nser(pairs, t):
         return [p[t][1] for p in pairs]
     def alive(pairs):
-        return any(p[t][1] for p in pairs for t in range(3))
+        return any(p[t][1] for p in pairs for t in range(NT))
 
-    # 行格式：[名, w20, n20, w120, n120, w200, n200]
-    l1 = [[k] + [x for t in range(3) for x in (wser(pairs, t), nser(pairs, t))]
+    # 行格式：[名, w10,n10, w20,n20, w30,n30, w60,n60, w120,n120]
+    l1 = [[k] + [x for t in range(NT) for x in (wser(pairs, t), nser(pairs, t))]
           for k, pairs in sorted(l1w.items()) if alive(pairs)]
     l2code = {}
     for s in stocks:
         l2code.setdefault(s['l2'], s['c2'])
-    # 行格式：[二级代码, 名, 父, w20, n20, w120, n120, w200, n200]
+    # 行格式：[二级代码, 名, 父, w10,n10, w20,n20, w30,n30, w60,n60, w120,n120]
     l2 = [[l2code.get(k, ''), k, next(s['l1'] for s in stocks if s['l2'] == k)]
-          + [x for t in range(3) for x in (wser(pairs, t), nser(pairs, t))]
+          + [x for t in range(NT) for x in (wser(pairs, t), nser(pairs, t))]
           for k, pairs in sorted(l2w.items()) if alive(pairs)]
 
     print('一级 %d 个 · 二级 %d 个 · 个股 %d 只 · 末行 %s'
           % (len(l1), len(l2), len(base), days[-1]), flush=True)
     if l1:
-        print('  末日前 3 个一级：' + '，'.join(
-            '%s %.1f%%' % (x[0], x[1][-1]) for x in sorted(l1, key=lambda z: -(z[1][-1] or 0))[:3]))
-        print('  末日弱 3 个一级：' + '，'.join(
-            '%s %.1f%%' % (x[0], x[1][-1]) for x in sorted(l1, key=lambda z: (z[1][-1] or 0))[:3]))
+        # 末日前 3 个一级（按 MA20 排序，索引 1 + 2*1 = 3 就是 w20）
+        print('  末日前 3 个一级（MA20）：' + '，'.join(
+            '%s %.1f%%' % (x[0], x[3][-1]) for x in sorted(l1, key=lambda z: -(z[3][-1] or 0))[:3]))
+        print('  末日弱 3 个一级（MA20）：' + '，'.join(
+            '%s %.1f%%' % (x[0], x[3][-1]) for x in sorted(l1, key=lambda z: (z[3][-1] or 0))[:3]))
 
     # 近 60 天全量档（含只数）；长窗只留一级宽度，见文件头注释
     KEEP = 60
@@ -322,7 +332,7 @@ def main():
     hist = {'v': 1, 'ma': list(MAS), 'days': days[-k:],
             'l1': [cut(r, 1) for r in l1], 'l2': [cut(r, 3) for r in l2]}
     histx = {'v': 1, 'ma': list(MAS), 'days': days,
-             'l1': [[r[0], r[1], r[3], r[5]] for r in l1]}
+             'l1': [[r[0]] + [r[1 + 2 * t] for t in range(NT)] for r in l1]}
     baseo = {'v': 1, 'ma': list(MAS), 'day': days[-1], 'n': len(base), 's': base}
     if dry:
         print('--dry：不写云端。hist=%d 字节（%d 天）histx=%d 字节（%d 天）base=%d 字节'
@@ -333,6 +343,17 @@ def main():
             json.dumps(hist, ensure_ascii=False, indent=1))
         io.open(os.path.join(HERE, '_sector_dryx.json'), 'w', encoding='utf-8', newline='').write(
             json.dumps(histx, ensure_ascii=False, indent=1))
+        return
+    # --dump：全量跑一遍但只在本地落一份三个键的 payload（页面离线预览 / 先看体积再决定写不写云端）
+    if dump:
+        blob = {'sector:hist': hist, 'sector:histx': histx, 'sector:base': baseo}
+        txt = json.dumps(blob, ensure_ascii=False, separators=(',', ':'))
+        io.open(dump, 'w', encoding='utf-8', newline='').write(txt)
+        print('--dump：未写云端。hist=%d / histx=%d / base=%d 字节，合计 %d → %s'
+              % (len(json.dumps(hist, ensure_ascii=False, separators=(',', ':'))),
+                 len(json.dumps(histx, ensure_ascii=False, separators=(',', ':'))),
+                 len(json.dumps(baseo, ensure_ascii=False, separators=(',', ':'))),
+                 len(txt), dump), flush=True)
         return
 
     url, tok = cred()
