@@ -343,8 +343,10 @@ def main():
     print('=' * 78)
 
     if a.json:
+        # body 是原始 bytes，不能直接进 JSON；只留体积，正文丢掉
+        slim = [{k: v for k, v in x.items() if k != 'body'} for x in out]
         payload = {'at': dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
-                   'python': sys.version.split()[0], 'items': out}
+                   'python': sys.version.split()[0], 'items': slim}
         with open(a.json, 'w', encoding='utf-8') as f:
             json.dump(payload, f, ensure_ascii=False, indent=1)
         print('JSON → %s' % a.json)
