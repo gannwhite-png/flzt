@@ -99,3 +99,31 @@ dry run 通过后，正式版会再加一个 `daily.yml`，要点：
 - 每个 step `continue-on-error: true`，一个失败不拖累后面
 - `concurrency: cancel-in-progress: false` 防重入
 - `workflow_dispatch` 带 `only` 参数，便于单独补跑某一天某个任务
+
+---
+
+## 附二：2026-12-09 实测结果（GitHub Actions · 美西 runner）
+
+Run #2 `success`（https://github.com/gannwhite-png/flzt/actions/runs/48218848747）
+
+| 数据源 | 延迟 | 样本 | 结论 |
+|---|---|---|---|
+| 新浪日K jsonp | 1,577 ms | 2,170 B | ✅ |
+| 东财申万行业树 | 1,741 ms | 636 KB | ✅ |
+| 东财融资余额 | 492 ms | 4,015 B | ✅ |
+| 东财国债收益率 | 479 ms | 1,501 B | ✅ |
+| 中金所期权 CSV | 1,198 ms | 805 行 | ✅ |
+| 新浪期货日K | 2,200 ms | 2,400 根 | ✅ |
+| 同花顺 v6 line | 1,690 ms | 2/2 指数 | ✅（反爬最严，竟然通） |
+| 上交所 ETF 份额 | 1,297 ms | 941 只 | ✅ |
+| 东财 push2his 资金流 | 1,082 ms | — | ⚠️ 概率性，run #1 通、run #2 断（本机也同样） |
+
+**并发压测**：40 只 × 8 线程，40/40 成功，p50 866 ms / p95 1,669 ms，单只均 1.08 s，
+折算 **5,208 只约 12 分钟**（本机中国 IP 是 4.9 分钟，海外慢 2.5 倍，仍远低于 6 小时上限）。
+
+**两个已修的坑**：
+1. `gen_turn_hist.py` 原来写死 `curl.exe`，Linux 无此文件名 → 改为 `os.name == 'nt'` 判断，
+   并加 `urllib` 兜底；run #2 在 runner 上跑通（沪 7,431.4 / 深 8,146.0 / 总 15,577.4，末行 2026-12-08）。
+2. `probe_sources.py` 把含原始 `bytes` 的字典直接 `json.dump` → 改存去掉 `body` 的精简版。
+
+**最终结论：方案 A 可用，无需搬到国内。**
