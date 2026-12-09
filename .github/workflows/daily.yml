@@ -1,0 +1,295 @@
+name: daily-sync
+
+# 飞龙在天 · 云端数据每日同步（替代本机绿色版的调度器）
+#
+# 设计要点：
+#   1) 一个 workflow、串行多个 step。**不要拆成多个 workflow 并行跑** ——
+#      同时打新浪/东财/同花顺必然触发限流（本机调度器第一条红线也是串行）。
+#   2) 三个 cron，三种批次。GitHub 的 cron 一律 UTC，北京时间要减 8 小时：
+#        09:10 北京 = 10 1 * * 1-5   → morning：融资余额（开盘前发布）
+#        15:15 北京 = 15 7 * * 1-5   → main   ：成交额/升贴水/PCR/加仓/板块/ETF资金流
+#        17:40 北京 = 40 9 * * 1-5   → late   ：利率（收盘后才更新）+ 指数资金流
+#      用 github.event.schedule 判断是哪一次触发的，所以不必建三个 workflow。
+#   3) 每个 step 都 continue-on-error，一个失败不拖累后面的；最后一步出汇总表。
+#   4) concurrency 防重入：手动补跑时不会和定时任务撞车。
+
+on:
+  schedule:
+    - cron: '10 1 * * 1-5'   # 北京 09:10
+    - cron: '15 7 * * 1-5'   # 北京 15:15
+    - cron: '40 9 * * 1-5'   # 北京 17:40
+  workflow_dispatch:
+    inputs:
+      only:
+        description: '跑哪一批'
+        type: choice
+        default: all
+        options:
+          - all
+          - morning
+          - main
+          - late
+      dry:
+        description: '只抓不写云端（首次上线务必先用它跑一次）'
+        type: boolean
+        default: false
+      backfill_etf:
+        description: '强制回补 ETF 份额缓存（首次运行或缓存丢失时用，约 2000 个交易日）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feilong-daily
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      # 容器默认 UTC。Python 的 datetime.now() 认 TZ 环境变量，
+      # 不设这一行，「今天」会被判成昨天，静默写错行 —— 这是唯一会静默出错的坑。
+      TZ: Asia/Shanghai
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 决定这一轮跑哪些任务。用 step 的 outputs（而不是 GITHUB_ENV）传给后面的 if，
+      # 因为 step 级 if 读 env 上下文会慢一拍，outputs 是确定的。
+      - name: 决定本批任务
+        id: plan
+        run: |
+          B="${{ inputs.only }}"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            case "${{ github.event.schedule }}" in
+              "10 1 * * 1-5") B=morning ;;
+              "15 7 * * 1-5") B=main ;;
+              "40 9 * * 1-5") B=late ;;
+              *)              B=all ;;
+            esac
+          fi
+          [ -z "$B" ] && B=all
+
+          M=0; T=0; BA=0; P=0; E=0; S=0; FE=0; FM=0; R=0
+          case "$B" in
+            all)     M=1; T=1; BA=1; P=1; E=1; S=1; FE=1; FM=1; R=1 ;;
+            morning) M=1 ;;
+            main)    T=1; BA=1; P=1; E=1; S=1; FE=1 ;;
+            late)    FM=1; R=1 ;;
+            *)       echo "未知批次：$B"; exit 1 ;;
+          esac
+          D="0"; [ "${{ inputs.dry }}" = "true" ] && D="1"
+
+          echo "批次 $B（dry=$D）"
+          {
+            echo "margin=$M"; echo "turn=$T"; echo "basis=$BA"; echo "pcr=$P"
+            echo "etf=$E"; echo "sector=$S"; echo "flowetf=$FE"; echo "flowem=$FM"
+            echo "rate=$R"; echo "dry=$D"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 飞龙在天 · 云端同步"
+            echo ""
+            echo "- 批次：\`$B\`　dry：\`$D\`"
+            echo "- 北京：\`$(date '+%F %T')\`　UTC：\`$(date -u '+%F %T')\`"
+            echo "- 仓库：\`$GITHUB_REPOSITORY\`　触发：\`$GITHUB_EVENT_NAME\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 检查 Secrets
+        run: |
+          if [ -z "$UPSTASH_REDIS_REST_URL" ] || [ -z "$UPSTASH_REDIS_REST_TOKEN" ]; then
+            echo "::error::缺少 UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN"
+            echo "Settings → Secrets and variables → Actions 里加这两个 Secret 后重跑。"
+            exit 1
+          fi
+          echo "Secrets 就位（URL 前缀 ${UPSTASH_REDIS_REST_URL%%//*}//…）"
+
+      # ---------------- morning（北京 09:10）----------------
+      - name: 融资余额 margin:hist
+        id: margin
+        if: steps.plan.outputs.margin == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_margin_hist.py $D 2>&1 | tail -12
+
+      # ---------------- main（北京 15:15）----------------
+      # gen_turn_hist 只产本地 JSON，真正写云端的是 merge_turn.py（口径照抄本机 scheduler）
+      - name: 两市成交额 turn:hist
+        id: turn
+        if: steps.plan.outputs.turn == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 12
+        run: |
+          python gen_turn_hist.py 2>&1 | tail -12
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python merge_turn.py $D
+
+      - name: 期指升贴水 basis:hist
+        id: basis
+        if: steps.plan.outputs.basis == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_basis_hist.py $D 2>&1 | tail -14
+
+      - name: 期权 PCR pcr:hist
+        id: pcr
+        if: steps.plan.outputs.pcr == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_pcr_hist.py $D 2>&1 | tail -10
+
+      # ETF 份额缓存必须跨 run 保留：gen_etf_index 只读本地 etf_share_cache/，
+      # 全新 runner 上缓存是空的 → 指数会从 750 天缩成 12 天。push() 里虽有
+      # 「新序列 < 云端 90% 就不写」的保护，但那等于永远不更新，所以缓存一定要存住。
+      - name: 恢复 ETF 份额缓存
+        id: etfcache
+        if: steps.plan.outputs.etf == '1'
+        uses: actions/cache@v4
+        with:
+          path: engine/etf_share_cache
+          key: etf-share-${{ github.run_id }}
+          restore-keys: |
+            etf-share-
+
+      - name: 加仓指数 etf:index
+        id: etf
+        if: steps.plan.outputs.etf == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 25
+        run: |
+          N=$(ls etf_share_cache/*.json 2>/dev/null | wc -l)
+          echo "缓存里已有 $N 个交易日"
+          if [ "${{ inputs.backfill_etf }}" = "true" ] || [ "$N" -lt 1500 ]; then
+            echo "→ 回补 2000 个交易日（缓存太薄，本地版有 1901 天）"
+            python gen_etf_share.py --days 2000 2>&1 | tail -6
+          else
+            python gen_etf_share.py --days 12 2>&1 | tail -6
+          fi
+          P="--push"; [ "${{ steps.plan.outputs.dry }}" = "1" ] && P=""
+          echo "缓存现有 $(ls etf_share_cache/*.json 2>/dev/null | wc -l) 个交易日"
+          python gen_etf_index.py $P 2>&1 | tail -8
+
+      # 全链路最重的一步：5,208 只 × 363 根日 K，海外出口实测约 12 分钟
+      - name: 板块宽度 sector:hist/histx/base
+        id: sector
+        if: steps.plan.outputs.sector == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 40
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_sector_breadth.py $D 2>&1 | tail -18
+
+      - name: ETF 资金流 flow:etf
+        id: flowetf
+        if: steps.plan.outputs.flowetf == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 12
+        run: |
+          P="--push"; [ "${{ steps.plan.outputs.dry }}" = "1" ] && P=""
+          python gen_flow_etf.py $P 2>&1 | tail -10
+
+      # ---------------- late（北京 17:40）----------------
+      # 东财三个指数之间要等 60 秒，所以单独放一批
+      - name: 指数资金流 flow:em
+        id: flowem
+        if: steps.plan.outputs.flowem == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 20
+        run: |
+          P="--push"; [ "${{ steps.plan.outputs.dry }}" = "1" ] && P=""
+          python gen_flow_em.py $P 2>&1 | tail -12
+
+      - name: 利率 rate:hist
+        id: rate
+        if: steps.plan.outputs.rate == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_rate_hist.py $D 2>&1 | tail -14
+
+      # ---------------- 汇总 ----------------
+      - name: 汇总
+        if: always()
+        env:
+          O_MARGIN: ${{ steps.margin.outcome }}
+          O_TURN: ${{ steps.turn.outcome }}
+          O_BASIS: ${{ steps.basis.outcome }}
+          O_PCR: ${{ steps.pcr.outcome }}
+          O_ETF: ${{ steps.etf.outcome }}
+          O_SECTOR: ${{ steps.sector.outcome }}
+          O_FLOWETF: ${{ steps.flowetf.outcome }}
+          O_FLOWEM: ${{ steps.flowem.outcome }}
+          O_RATE: ${{ steps.rate.outcome }}
+        run: |
+          {
+            echo ""
+            echo "### 各任务结果"
+            echo ""
+            echo "| 任务 | 结果 |"
+            echo "|---|---|"
+            echo "| 融资余额 \`margin:hist\` | ${O_MARGIN:-skipped} |"
+            echo "| 两市成交额 \`turn:hist\` | ${O_TURN:-skipped} |"
+            echo "| 期指升贴水 \`basis:hist\` | ${O_BASIS:-skipped} |"
+            echo "| 期权 PCR \`pcr:hist\` | ${O_PCR:-skipped} |"
+            echo "| 加仓指数 \`etf:index\` | ${O_ETF:-skipped} |"
+            echo "| 板块宽度 \`sector:*\` | ${O_SECTOR:-skipped} |"
+            echo "| ETF 资金流 \`flow:etf\` | ${O_FLOWETF:-skipped} |"
+            echo "| 指数资金流 \`flow:em\` | ${O_FLOWEM:-skipped} |"
+            echo "| 利率 \`rate:hist\` | ${O_RATE:-skipped} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "--- 失败项 ---"
+          for kv in "margin:$O_MARGIN" "turn:$O_TURN" "basis:$O_BASIS" "pcr:$O_PCR" \
+                    "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
+                    "flowem:$O_FLOWEM" "rate:$O_RATE"; do
+            case "$kv" in
+              *:failure) echo "FAIL $kv" ;;
+            esac
+          done
+          echo "--- 完成 ---"
+
+      - name: 核对云端落地
+        if: always()
+        continue-on-error: true
+        run: python probe/cloud_status.py
+
+      - name: Upload 运行产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-${{ github.run_number }}
+          path: |
+            engine/_turn_hist.json
+            engine/etf_index.json
+            engine/flow_etf.json
+            engine/flow_em.json
+          retention-days: 7
+          if-no-files-found: ignore
