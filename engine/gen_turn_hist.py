@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, '_turn_hist.json')
@@ -25,13 +26,35 @@ UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
 REF = 'http://stockpage.10jqka.com.cn/'
 
 
+def _via_curl(url):
+    """优先用 curl：同花顺对 TLS 指纹敏感，curl 的口径和本机一致。
+    Windows 上二进制叫 curl.exe，Linux/macOS 只有 curl —— 别写死 .exe。"""
+    exe = 'curl.exe' if os.name == 'nt' else 'curl'
+    try:
+        r = subprocess.run([exe, '-sS', '--ssl-no-revoke', '--max-time', '30',
+                            '-H', 'User-Agent: ' + UA, '-H', 'Referer: ' + REF, url],
+                           capture_output=True)
+        return r.stdout
+    except (FileNotFoundError, OSError):
+        return b''
+
+
+def _via_urllib(url):
+    """没有 curl 时的兜底（某些精简容器里不装 curl）。"""
+    req = urllib.request.Request(url)
+    req.add_header('User-Agent', UA)
+    req.add_header('Referer', REF)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+    except Exception:
+        return b''
+
+
 def fetch(code, path_cache):
     url = 'https://d.10jqka.com.cn/v6/line/%s/01/last.js' % code
     for attempt in range(3):
-        r = subprocess.run(['curl.exe', '-sS', '--ssl-no-revoke', '--max-time', '30',
-                            '-H', 'User-Agent: ' + UA, '-H', 'Referer: ' + REF, url],
-                           capture_output=True)
-        raw = r.stdout
+        raw = _via_curl(url) or _via_urllib(url)
         if raw:
             io.open(path_cache, 'wb').write(raw)
             return raw
