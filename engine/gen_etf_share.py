@@ -41,15 +41,73 @@ def get(url, enc='utf-8', timeout=25, retries=3):
     raise last
 
 
-def calendar(n):
-    """最近 n 个交易日（含今日，若已收盘），取自上证指数日 K。"""
+def _cal_sina(n):
+    """主源：新浪 jsonp。海外出口偶尔返回反爬页（无 `([` 标记），故必须兜底。"""
     txt = get(KL + str(n + 12))
     i, j = txt.find('(['), txt.rfind('])')
     if i < 0 or j < 0:
-        raise RuntimeError('日历解析失败')
+        raise RuntimeError('无 ([ 标记，%d 字节：%r' % (len(txt), txt[:70]))
     k = json.loads(txt[i + 1:j + 1])
     days = sorted({str(b['day'])[:10] for b in k})
+    if not days:
+        raise RuntimeError('返回 0 条')
     return days[-n:]
+
+
+def _cal_tencent(n):
+    """备源 1：腾讯 fqkline。海外一般可达，不需要 Referer。"""
+    txt = get('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get'
+              '?param=sh000001,day,,,%d,qfq' % (n + 12))
+    j = json.loads(txt)
+    d = ((j.get('data') or {}).get('sh000001') or {})
+    rows = d.get('qfqday') or d.get('day') or []
+    days = sorted({str(r[0])[:10] for r in rows if r})
+    if not days:
+        raise RuntimeError('返回 0 条，%d 字节：%r' % (len(txt), txt[:70]))
+    return days[-n:]
+
+
+def _cal_em(n):
+    """备源 2：东财 K 线（与本项目其它抓取器同一出口，限流时会断）。"""
+    txt = get('https://push2his.eastmoney.com/api/qt/stock/kline/get'
+              '?secid=1.000001&klt=101&fqt=1&lmt=%d&fields1=f1,f2&fields2=f51,f53' % (n + 12))
+    j = json.loads(txt)
+    ks = ((j.get('data') or {}).get('klines') or [])
+    days = sorted({str(r).split(',')[0] for r in ks})
+    if not days:
+        raise RuntimeError('返回 0 条')
+    return days[-n:]
+
+
+def _cal_weekday(n):
+    """末位兜底：按「周一到周五」倒推。法定假日会抓出空目录，
+    计为 empty（不写缓存文件），对 load() 无影响，只是白花几个请求。"""
+    import datetime
+    d = datetime.date.today()
+    out = []
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d.isoformat())
+        d -= datetime.timedelta(days=1)
+    return sorted(out)
+
+
+def calendar(n):
+    """最近 n 个交易日（含今日，若已收盘）。新浪 → 腾讯 → 东财 → 工作日近似。"""
+    errs = []
+    for nm, fn in (('sina', _cal_sina), ('tencent', _cal_tencent), ('em', _cal_em)):
+        try:
+            days = fn(n)
+            print('交易日历来源：%s（%d 天）' % (nm, len(days)))
+            if len(days) < n:
+                print('  注意：该源只返回到 %d 天，少于请求的 %d 天' % (len(days), n))
+            return days
+        except Exception as e:
+            msg = str(e)[:120]
+            errs.append('%s=%s' % (nm, msg))
+            print('  日历源 %s 失败：%s' % (nm, msg))
+    print('三个日历源都不可用，退回工作日近似（节假日会抓到空目录，不影响结果）')
+    return _cal_weekday(n)
 
 
 def fetch(day):
