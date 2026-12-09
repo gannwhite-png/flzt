@@ -229,3 +229,45 @@ defaults:
 这个键在云端历来就是「缺失」，页面走「em 缺只提示」的降级，不影响其它八项。
 暂按 best effort 保留，等东财松口或改用别的资金流口径再补。
 
+---
+
+## 附五、心跳：别让 GitHub 把定时任务停了
+
+**规则**：仓库连续 **60 天没有任何提交**，GitHub 会静默停用这个仓库下所有 `schedule`
+类型的 workflow。`daily-sync` 会变成 `disabled` 状态，页面上只留一行
+"This scheduled workflow is disabled"，**不会发邮件、不会报错、数据就那么悄悄地断了**。
+手动跑一次 `workflow_dispatch` 不会恢复它 —— 停用状态得去 Actions 页面点 "Enable workflow"。
+
+**对策**：`heartbeat.yml`，每月 **1 号和 15 号 UTC 03:23**（北京 11:23）各提交一次
+`HEARTBEAT.md` 的时间戳。两次间隔最长 30 天，即使某次调度被 GitHub 吞掉，离 60 天线
+也还有一倍余量。
+
+设计上的几个刻意选择：
+
+- **只改一个文件、只动一行**：`HEARTBEAT.md` 每次被整个重写，内容里带 UTC / 北京时间戳，
+  所以 diff 恒为 `1 insertion(+), 1 deletion(-)`，仓库不会越滚越大。
+- **不碰数据、不碰 Upstash、不需要 secret**：和抓取完全解耦，它挂了不影响 daily-sync。
+- **`permissions: contents: write` + `actions: read`**：前者用于提交，后者用于读 workflow 状态。
+- **用 `GITHUB_TOKEN` 提交**：这种提交**不会触发其它 workflow**，不会连累 daily-sync 多跑一轮。
+- **最后一步是体检**：列出仓库里所有 workflow 的 `state`，只要 `daily.yml` 不是 `active`
+  就在 Job Summary 里打红字警告。该步 `continue-on-error: true` —— 心跳本身已经提交完了，
+  体检失败不该把整次运行标红。
+
+**2026-12-09 实测**（run `48229319219`，手动触发，23 秒完成）：
+
+```
+[main e7aa9d2] chore(heartbeat): 2026-12-09
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+ 8189ce0..e7aa9d2  main -> main
+
+| workflow | 状态 | 文件 |
+|---|---|---|
+| daily-sync | active | .github/workflows/daily.yml |
+| heartbeat | active | .github/workflows/heartbeat.yml |
+| probe-overseas | active | .github/workflows/probe.yml |
+```
+
+**真被停了怎么办**：去仓库 Actions 页面选中 `daily-sync`，右上角会有一个
+"Enable workflow" 按钮（或 Settings → Actions → General 里把停用的 workflow 重新启用）。
+启用后当次的定时不会补跑，需要手动 `Run workflow` 补一次数据。
+
