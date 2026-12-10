@@ -24,6 +24,7 @@ KEYS = [
     ('flow:etf', 'ETF 资金流'),
     ('flow:em', '指数资金流'),
     ('turn:hist', '两市成交额'),
+    ('etf:tn:hist', 'ETF 四指数日档'),
 ]
 
 
