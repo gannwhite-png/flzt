@@ -25,6 +25,7 @@ KEYS = [
     ('flow:em', '指数资金流'),
     ('turn:hist', '两市成交额'),
     ('etf:tn:hist', 'ETF 四指数日档'),
+    ('breadth:latest', '广度日档 TRIN/MCL/涨跌停'),
 ]
 
 
@@ -57,6 +58,8 @@ def last_day(o):
     if isinstance(d, list) and d:
         n = len(d)
         x = d[-1]
+        if isinstance(x, dict):
+            return str(x.get('d') or x.get('day') or '?'), n
         if isinstance(x, list) and x:
             return str(x[0]), n
         return str(x), n
