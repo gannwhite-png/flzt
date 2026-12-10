@@ -28,6 +28,7 @@ on:
           - all
           - morning
           - main
+          - breadth
           - late
       dry:
         description: '只抓不写云端（首次上线务必先用它跑一次）'
@@ -35,6 +36,10 @@ on:
         default: false
       backfill_etf:
         description: '强制回补 ETF 份额缓存（首次运行或缓存丢失时用，约 2000 个交易日）'
+        type: boolean
+        default: false
+      force_breadth:
+        description: '强制重写当日 breadth:latest（只重写当天，历史行原样保留；手动补跑用）'
         type: boolean
         default: false
 
@@ -88,21 +93,23 @@ jobs:
           fi
           [ -z "$B" ] && B=all
 
-          M=0; T=0; BA=0; P=0; E=0; S=0; FE=0; FM=0; R=0
+          M=0; T=0; BA=0; P=0; E=0; S=0; FE=0; FM=0; R=0; BD=0
           case "$B" in
-            all)     M=1; T=1; BA=1; P=1; E=1; S=1; FE=1; FM=1; R=1 ;;
+            all)     M=1; T=1; BA=1; P=1; BD=1; E=1; S=1; FE=1; FM=1; R=1 ;;
             morning) M=1 ;;
-            main)    T=1; BA=1; P=1; E=1; S=1; FE=1 ;;
+            main)    T=1; BA=1; P=1; BD=1; E=1; S=1; FE=1 ;;
+            breadth) BD=1 ;;
             late)    FM=1; R=1 ;;
             *)       echo "未知批次：$B"; exit 1 ;;
           esac
           D="0"; [ "${{ inputs.dry }}" = "true" ] && D="1"
+          FB="0"; [ "${{ inputs.force_breadth }}" = "true" ] && FB="1"
 
-          echo "批次 $B（dry=$D）"
+          echo "批次 $B（dry=$D, force_breadth=$FB）"
           {
             echo "margin=$M"; echo "turn=$T"; echo "basis=$BA"; echo "pcr=$P"
             echo "etf=$E"; echo "sector=$S"; echo "flowetf=$FE"; echo "flowem=$FM"
-            echo "rate=$R"; echo "dry=$D"
+            echo "rate=$R"; echo "breadth=$BD"; echo "dry=$D"; echo "forcebd=$FB"
           } >> "$GITHUB_OUTPUT"
 
           {
@@ -134,6 +141,18 @@ jobs:
           python gen_margin_hist.py $D 2>&1 | tail -12
 
       # ---------------- main（北京 15:15）----------------
+      # 快变量 TRIN / MCL / 涨跌停 共用的 breadth:latest 日档。
+      # 以前只靠本机脚本或页面兜底写，这里补上云端定时任务；页面兜底保留为双保险。
+      - name: 广度日档 breadth:latest
+        id: breadth
+        if: steps.plan.outputs.breadth == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 15
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          F=""; [ "${{ steps.plan.outputs.forcebd }}" = "1" ] && F="--force"
+          python cloud_breadth.py $D $F 2>&1 | tail -20
       # gen_turn_hist 只产本地 JSON，真正写云端的是 merge_turn.py（口径照抄本机 scheduler）
       - name: 两市成交额 turn:hist
         id: turn
@@ -267,6 +286,7 @@ jobs:
           O_FLOWETF: ${{ steps.flowetf.outcome }}
           O_FLOWEM: ${{ steps.flowem.outcome }}
           O_RATE: ${{ steps.rate.outcome }}
+          O_BREADTH: ${{ steps.breadth.outcome }}
         run: |
           {
             echo ""
@@ -284,12 +304,13 @@ jobs:
             echo "| ETF 资金流 \`flow:etf\` | ${O_FLOWETF:-skipped} |"
             echo "| 指数资金流 \`flow:em\` | ${O_FLOWEM:-skipped} |"
             echo "| 利率 \`rate:hist\` | ${O_RATE:-skipped} |"
+            echo "| 广度日档 \`breadth:latest\` | ${O_BREADTH:-skipped} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "--- 失败项 ---"
           for kv in "margin:$O_MARGIN" "turn:$O_TURN" "basis:$O_BASIS" "pcr:$O_PCR" \
                     "etfturn:$O_ETFTURN" "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
-                    "flowem:$O_FLOWEM" "rate:$O_RATE"; do
+                    "flowem:$O_FLOWEM" "rate:$O_RATE" "breadth:$O_BREADTH"; do
             case "$kv" in
               *:failure) echo "FAIL $kv" ;;
             esac
