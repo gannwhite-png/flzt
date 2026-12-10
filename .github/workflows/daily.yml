@@ -166,6 +166,18 @@ jobs:
           D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
           python gen_pcr_hist.py $D 2>&1 | tail -10
 
+      # 页面自己盘中也会写这份日档，但只要那天没人打开页面就会缺一天；
+      # 收盘后由这里补一笔，保证「每天都有」。两侧都只认「只增不减」，互不覆盖成小值。
+      - name: ETF 四指数日档 etf:tn:hist
+        id: etfturn
+        if: steps.plan.outputs.turn == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 8
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_etf_turn.py $D 2>&1 | tail -8
+
       # ETF 份额缓存必须跨 run 保留：gen_etf_index 只读本地 etf_share_cache/，
       # 全新 runner 上缓存是空的 → 指数会从 750 天缩成 12 天。push() 里虽有
       # 「新序列 < 云端 90% 就不写」的保护，但那等于永远不更新，所以缓存一定要存住。
@@ -249,6 +261,7 @@ jobs:
           O_TURN: ${{ steps.turn.outcome }}
           O_BASIS: ${{ steps.basis.outcome }}
           O_PCR: ${{ steps.pcr.outcome }}
+          O_ETFTURN: ${{ steps.etfturn.outcome }}
           O_ETF: ${{ steps.etf.outcome }}
           O_SECTOR: ${{ steps.sector.outcome }}
           O_FLOWETF: ${{ steps.flowetf.outcome }}
@@ -265,6 +278,7 @@ jobs:
             echo "| 两市成交额 \`turn:hist\` | ${O_TURN:-skipped} |"
             echo "| 期指升贴水 \`basis:hist\` | ${O_BASIS:-skipped} |"
             echo "| 期权 PCR \`pcr:hist\` | ${O_PCR:-skipped} |"
+            echo "| ETF 四指数日档 \`etf:tn:hist\` | ${O_ETFTURN:-skipped} |"
             echo "| 加仓指数 \`etf:index\` | ${O_ETF:-skipped} |"
             echo "| 板块宽度 \`sector:*\` | ${O_SECTOR:-skipped} |"
             echo "| ETF 资金流 \`flow:etf\` | ${O_FLOWETF:-skipped} |"
@@ -274,7 +288,7 @@ jobs:
 
           echo "--- 失败项 ---"
           for kv in "margin:$O_MARGIN" "turn:$O_TURN" "basis:$O_BASIS" "pcr:$O_PCR" \
-                    "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
+                    "etfturn:$O_ETFTURN" "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
                     "flowem:$O_FLOWEM" "rate:$O_RATE"; do
             case "$kv" in
               *:failure) echo "FAIL $kv" ;;
