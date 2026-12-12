@@ -296,6 +296,41 @@ jobs:
           D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
           python gen_macro_mktcap.py $D 2>&1 | tail -10
 
+      # v2.29：慢变量「DR007」与「CNH HIBOR」—— 页面已改为只读云端。
+      # DR007 放 main 批（15:15 北京）：FDR007 当日 11:00 定盘，收盘前就能拿到当天值；
+      # 香港 CNH HIBOR 同样上午发布，一并放 main 批。两者都是轻请求（1~5 次 GET）。
+      - name: DR007 macro:dr007
+        id: mdr
+        if: steps.plan.outputs.breadth == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_macro_dr.py $D 2>&1 | tail -10
+
+      - name: CNH HIBOR macro:hibor
+        id: mhib
+        if: steps.plan.outputs.breadth == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 12
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_macro_hibor.py $D 2>&1 | tail -10
+
+      # v2.29：中变量「估值位置」的分母 —— GDP 季度累计值。季度数据，放 late 批跟着 PE 一起跑；
+      # TTM（滚动四季）由页面算，脚本只负责把 48 个季度写全。
+      - name: GDP 季度 macro:gdp
+        id: mgdp
+        if: steps.plan.outputs.rate == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_macro_gdp.py $D 2>&1 | tail -10
+
       # ---------------- 汇总 ----------------
       - name: 汇总
         if: always()
@@ -313,6 +348,9 @@ jobs:
           O_BREADTH: ${{ steps.breadth.outcome }}
           O_MPE: ${{ steps.mpe.outcome }}
           O_MMKT: ${{ steps.mmkt.outcome }}
+          O_MDR: ${{ steps.mdr.outcome }}
+          O_MHIB: ${{ steps.mhib.outcome }}
+          O_MGDP: ${{ steps.mgdp.outcome }}
         run: |
           {
             echo ""
@@ -333,13 +371,17 @@ jobs:
             echo "| 广度日档 \`breadth:latest\` | ${O_BREADTH:-skipped} |"
             echo "| 沪深300 PE \`macro:pe300\` | ${O_MPE:-skipped} |"
             echo "| 全A总市值 \`macro:mktcap\` | ${O_MMKT:-skipped} |"
+            echo "| DR007 \`macro:dr007\` | ${O_MDR:-skipped} |"
+            echo "| CNH HIBOR \`macro:hibor\` | ${O_MHIB:-skipped} |"
+            echo "| GDP 季度 \`macro:gdp\` | ${O_MGDP:-skipped} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "--- 失败项 ---"
           for kv in "margin:$O_MARGIN" "turn:$O_TURN" "basis:$O_BASIS" "pcr:$O_PCR" \
                     "etfturn:$O_ETFTURN" "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
                     "flowem:$O_FLOWEM" "rate:$O_RATE" "breadth:$O_BREADTH" \
-                    "mpe:$O_MPE" "mmkt:$O_MMKT"; do
+                    "mpe:$O_MPE" "mmkt:$O_MMKT" \
+                    "mdr:$O_MDR" "mhib:$O_MHIB" "mgdp:$O_MGDP"; do
             case "$kv" in
               *:failure) echo "FAIL $kv" ;;
             esac
