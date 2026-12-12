@@ -8,7 +8,7 @@
 所以改成脚本每日写云端，页面只读。
 
 口径：
-  FDR007 单位 %，保留 4 位。取最近 KEEP=400 个交易日（约 1 年半），
+  FDR007 单位 %，保留 4 位。取最近 KEEP 个交易日（全量试探上限，实测只能到 2017-05-31），
   用于画日线 + 20 日均线 + 一年中位数分位。
 
 payload（紧凑）：
@@ -34,8 +34,10 @@ API = ('https://www.chinamoney.com.cn/ags/ms/cm-u-bk-currency/FrrHis'
 HDR = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
                      'AppleWebKit/537.36 Chrome/120 Safari/537.36'}
 SRC = os.path.join(os.path.dirname(__file__), '..', 'index.html')
-KEEP = 400
-SEG = 190            # 单次跨度：约 190 自然日 ≈ 130 个交易日 < 200 条上限
+KEEP = 3000           # V2.32：400 → 3000。FDR007 **真实首日 2017-05-31**，更早全是字符串 "---"（缺测），
+                      # 所以 3000 只是试探上限，实际落到约 2379 天；再往上加也是空跑。
+SEG = 190             # 单次跨度：约 190 自然日 ≈ 130 个交易日 < 200 条上限
+SEG_MAX = 26          # 最多 26 段 ≈ 13.5 年，够 3000 个交易日
 
 
 def http(u, timeout=30, hdr=None):
@@ -109,7 +111,7 @@ def fetch():
     """从今天往前按 SEG 切段，凑够 KEEP 个交易日就停。单段之间隔 0.6s 防限流。"""
     mix = {}
     got_any = False
-    for i in range(5):                      # 最多 5 段 ≈ 2.6 年，足够 400 个交易日
+    for i in range(SEG_MAX):                # 最多 26 段 ≈ 13.5 年，够 3000 个交易日
         e = shift(i * SEG)
         s = shift((i + 1) * SEG)
         if i:
