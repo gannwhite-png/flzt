@@ -38,8 +38,8 @@ HDR = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
                      'AppleWebKit/537.36 Chrome/120 Safari/537.36',
        'Referer': 'https://data.eastmoney.com/'}
 SRC = os.path.join(os.path.dirname(__file__), '..', 'index.html')
-KEEP = 250
-PAGES = 5            # 5×500 条 ≈ 310 个交易日，留够余量
+KEEP = 3000          # V2.32：250 → 3000（约 2014 年中起 12 年；东财该表实测能到 2014-03）
+PAGES = 55           # 55×500 条 ≈ 3400 个交易日，留够余量
 
 TERMS = [('on', ('隔夜', 'O/N')), ('w1', ('1周',)), ('w2', ('2周',)),
          ('m1', ('1月',)), ('m2', ('2月',)), ('m3', ('3月',)),
