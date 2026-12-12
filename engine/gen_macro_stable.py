@@ -3,12 +3,14 @@
 
 为什么走云端而不是页面直连：
   ① 这是**季度**数据，一年只变 4 次，页面每次开都要打东财的 F10 接口不值当；
-  ② 抓一次要翻 20 个报告期（20 次请求），页面做这个会明显拖慢首屏；
+  ② 抓一次要翻 48 个报告期（每期还要翻页，合计 100+ 次请求），页面做这个会明显拖慢首屏；
   ③ 与「云端归档、页面只读」的既定口径一致。
 
 数据源（都是东财 datacenter，`ACAO: *`，但按上面理由仍走云端）：
   · `RPT_F10_EH_FREEHOLDERS`     十大流通股东明细 —— 按股东名 + END_DATE 反查全市场，
-                                 一期 1 页（约 50 行），20 期共 20 次请求 → 历史序列
+                                 **必须翻页**：单页上限 500 行，历史高峰（2015Q3 救市后
+                                 汇金投资 1146 只 + 证金 785 只）一期 1931 行要 4 页；
+                                 pageSize 撞 500 不代表抓全 —— 这是本脚本最容易踩的坑。
   · `RPT_FREEHOLDERS_BASIC_INFONEW` 东财已聚合好的「股东持股汇总」—— 但**只返回最新一期**，
                                  用来给当期做**自校验**（官方只数/市值必须是脚本自己算出的一致值）
   · `RPT_FREEHOLDERS_HD_REPORTDATE` 报告期字典（含「2026三季报」这类名称）
@@ -30,7 +32,7 @@ payload：
   {v:1, ts, day:'2026-09-30', name:'2026三季报', due:'2026-10-31', ready:1,
    upd:'2026-10-31',            # 当期记录里最大的 UPDATE_DATE
    cur:{d,name,h:{cap,n},a:{cap,n},c:{cap,n},t:{cap,n},acap, chg:{add,up,down,flat}},
-   hist:[{d,n,h,a,c,t,hn,an,cn}, ...]}   # 20 期，升序；h/a/c/t 亿元，hn/an/cn 只数
+   hist:[{d,n,h,a,c,t,hn,an,cn}, ...]}   # 48 期（2014Q4 起），升序；h/a/c/t 亿元，hn/an/cn 只数
 
   h = 汇金投资，a = 汇金资管，c = 证金，t = 三家合计；acap = 三家的 A 股部分合计
 
@@ -64,7 +66,7 @@ HUI_INV = '中央汇金投资有限责任公司'
 HUI_ASSET = '中央汇金资产管理有限责任公司'
 CSF = '中国证券金融股份有限公司'
 NAMES = [HUI_INV, HUI_ASSET, CSF]
-KEEP = 20                 # 保留最近 20 个报告期（5 年）
+KEEP = 48                 # 保留最近 48 个报告期（12 年，回到 2014Q4：覆盖 2015 救市前后）
 STD_MD = ('03-31', '06-30', '09-30', '12-31')
 
 
@@ -161,15 +163,28 @@ def periods():
 
 
 # ---------------- 抓取与聚合 ----------------
-def fetch_period(d):
-    """一个报告期的三家明细 → 聚合"""
+def fetch_period(d, max_page=10):
+    """一个报告期的三家明细 → 聚合。
+
+    **必须翻页**：东财单页上限 500 行。2015–2021 年汇金资管/证金持股上千只，
+    一期原始行数可达 1900+（2015Q3 = 1931 行 / 4 页）。只看第 1 页会把市值和只数
+    双双低估 —— 这正是「只数曲线」早年看起来平、近年突然掉的原因之一。
+    翻页用 (证券代码, 股东名) 去重：排序字段是市值降序，跨页可能有并列导致重复。
+    """
     flt = '(HOLDER_NAME in ("%s"))(END_DATE=\'%s\')' % ('","'.join(NAMES), d)
-    rows = http_json({'reportName': RN_HOLD, 'columns': 'ALL', 'filter': flt,
-                      'pageNumber': 1, 'pageSize': 500,
-                      'sortColumns': 'HOLDER_MARKET_CAP', 'sortTypes': -1})
+    seen = {}
+    for p in range(1, max_page + 1):
+        rows = http_json({'reportName': RN_HOLD, 'columns': 'ALL', 'filter': flt,
+                          'pageNumber': p, 'pageSize': 500,
+                          'sortColumns': 'HOLDER_MARKET_CAP', 'sortTypes': -1})
+        for x in rows:
+            seen.setdefault((x.get('SECURITY_CODE'), x.get('HOLDER_NAME')), x)
+        if len(rows) < 500:                  # 不足一页 = 取完
+            break
+        time.sleep(0.2)
     g = {}
     upd = ''
-    for x in rows:
+    for x in seen.values():
         nm = x.get('HOLDER_NAME')
         if nm not in NAMES:
             continue
