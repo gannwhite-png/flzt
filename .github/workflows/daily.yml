@@ -272,6 +272,30 @@ jobs:
           D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
           python gen_rate_hist.py $D 2>&1 | tail -14
 
+      # v2.28：慢变量「沪深300PE」—— 蛋卷 djapi 的十年周档，页面无 CORS 直连不了，
+      # 只能服务端写好让页面读云端。late 批（17:40 北京）跑，当晚蛋卷已更新当日值。
+      - name: 沪深300 PE macro:pe300
+        id: mpe
+        if: steps.plan.outputs.rate == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_macro_pe.py $D 2>&1 | tail -10
+
+      # v2.28：中变量「估值位置」的分子 —— 全A总市值，随 main 批（15:15 北京，收盘后）追加一条。
+      # 与 breadth 同批：两处都是 56 页 hs_a 快照，串行跑不会互相限流。
+      - name: 全A总市值 macro:mktcap
+        id: mmkt
+        if: steps.plan.outputs.breadth == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 15
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_macro_mktcap.py $D 2>&1 | tail -10
+
       # ---------------- 汇总 ----------------
       - name: 汇总
         if: always()
@@ -287,6 +311,8 @@ jobs:
           O_FLOWEM: ${{ steps.flowem.outcome }}
           O_RATE: ${{ steps.rate.outcome }}
           O_BREADTH: ${{ steps.breadth.outcome }}
+          O_MPE: ${{ steps.mpe.outcome }}
+          O_MMKT: ${{ steps.mmkt.outcome }}
         run: |
           {
             echo ""
@@ -305,12 +331,15 @@ jobs:
             echo "| 指数资金流 \`flow:em\` | ${O_FLOWEM:-skipped} |"
             echo "| 利率 \`rate:hist\` | ${O_RATE:-skipped} |"
             echo "| 广度日档 \`breadth:latest\` | ${O_BREADTH:-skipped} |"
+            echo "| 沪深300 PE \`macro:pe300\` | ${O_MPE:-skipped} |"
+            echo "| 全A总市值 \`macro:mktcap\` | ${O_MMKT:-skipped} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "--- 失败项 ---"
           for kv in "margin:$O_MARGIN" "turn:$O_TURN" "basis:$O_BASIS" "pcr:$O_PCR" \
                     "etfturn:$O_ETFTURN" "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
-                    "flowem:$O_FLOWEM" "rate:$O_RATE" "breadth:$O_BREADTH"; do
+                    "flowem:$O_FLOWEM" "rate:$O_RATE" "breadth:$O_BREADTH" \
+                    "mpe:$O_MPE" "mmkt:$O_MMKT"; do
             case "$kv" in
               *:failure) echo "FAIL $kv" ;;
             esac
