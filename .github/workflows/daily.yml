@@ -300,6 +300,19 @@ jobs:
           D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
           python gen_macro_pe.py $D 2>&1 | tail -10
 
+      # v2.33：慢变量「指数PE」—— 12 只宽基的 PE-TTM 全量周档。
+      # 9 只走中证官网 index-perf 的官方 peg（日频），3 只深证系走蛋卷（中证官网对 399xxx 返回 0 行）。
+      # 12 个请求，与 PE 同批（late 17:40 北京），串行不会限流。
+      - name: 指数 PE macro:idxpe
+        id: mipe
+        if: steps.plan.outputs.rate == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 15
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_macro_idxpe.py $D 2>&1 | tail -16
+
       # v2.28：中变量「估值位置」的分子 —— 全A总市值，随 main 批（15:15 北京，收盘后）追加一条。
       # 与 breadth 同批：两处都是 56 页 hs_a 快照，串行跑不会互相限流。
       - name: 全A总市值 macro:mktcap
