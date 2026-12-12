@@ -28,7 +28,7 @@
 import io, json, os, re, sys, time, urllib.parse, urllib.request
 
 KEY = 'rate:hist'
-# 东财服务端 pageSize 硬上限 500（传更大只回 500），要 1200 天必须分页
+# 东财服务端 pageSize 硬上限 500（传更大只回 500），要多少天必须分页
 PAGE = 500
 API = ('https://datacenter-web.eastmoney.com/api/data/v1/get'
        '?reportName=RPTA_WEB_TREASURYYIELD'
@@ -39,7 +39,9 @@ SINA = ('https://money.finance.sina.com.cn/quotes_service/api/json_v2.php'
         '/CN_MarketData.getKLineData?symbol=sh000300&scale=240&ma=no&datalen={}')
 SINA_HDR = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://finance.sina.com.cn'}
 SRC = os.path.join(os.path.dirname(__file__), '..', 'index.html')
-KEEP = 1200
+# V2.32：1200 → 4500（约 2008-10 起 18 年）。实测东财该报表可回溯到 2004-06，
+# 新浪沪深300 datalen 上限约 6050 行（2002-01 起），两边都够 4500。
+KEEP = 4500
 
 
 def http(u, timeout=30, hdr=None):
@@ -175,6 +177,13 @@ def main():
     sp = None if (last[1] is None or last[2] is None) else round(last[2] - last[1], 4)
     cu = None if (last[1] is None or last[3] is None) else round(last[1] - last[3], 4)
     print('%d 个交易日：%s → %s' % (len(ks), ks[0], ks[-1]), flush=True)
+    # 各列的实际覆盖：早年 30Y / 美国 10Y 可能没有，页面口径说明要如实写
+    for i, nm in ((1, '中国10Y'), (2, '中国30Y'), (3, '美国10Y'), (4, '10Y-1Y'), (5, '沪深300')):
+        have = [k for k in ks if len(got[k]) > i and got[k][i] is not None]
+        if have:
+            print('  %-8s %4d 天  首 %s' % (nm, len(have), have[0]), flush=True)
+        else:
+            print('  %-8s 无数据' % nm, flush=True)
     print('末值：中国10Y %s%% · 中国30Y %s%% · 美国10Y %s%% · 30Y−10Y %s · 中美 %s · 沪深300 %s'
           % (last[1], last[2], last[3], sp, cu, last[5]), flush=True)
     if dry:
