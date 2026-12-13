@@ -28,6 +28,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 KEY = 'macro:mktcap'
+# v2.34：同一份快照顺手算「市值TRIN」5 档，写云端 cl:hist（页面只读）
+KEY_HIST = 'cl:hist'
 API = ('https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php'
        '/Market_Center.getHQNodeData?page={}&num=100&sort=symbol&asc=1'
        '&node=hs_a&symbol=&_s_r_a=page')
@@ -36,7 +38,23 @@ HDR = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
        'Referer': 'https://finance.sina.com.cn/'}
 SRC = os.path.join(os.path.dirname(__file__), '..', 'index.html')
 KEEP = 1500
+KEEP_HIST = 1500
 PAGES = 60
+# 与页面 cloudAgg / CLOUD_BANDS 完全一致（含北交所，判涨 trade > settlement）
+BANDS = [
+    ('>5000亿', lambda v: v > 5000),
+    ('1000-5000亿', lambda v: 1000 <= v <= 5000),
+    ('500-1000亿', lambda v: 500 <= v < 1000),
+    ('100-500亿', lambda v: 100 <= v < 500),
+    ('<100亿', lambda v: v < 100),
+]
+
+
+def band_of(v):
+    for i, (_, f) in enumerate(BANDS):
+        if f(v):
+            return i
+    return -1
 
 
 def http(u, timeout=25, hdr=None):
@@ -93,11 +111,20 @@ def one(p):
 
 
 def snapshot():
-    """并发抓 60 页（56 页够，多抓 4 页当保险），返回 [总市值亿, 家数, 成交额亿]。"""
+    """并发抓 60 页（56 页够，多抓 4 页当保险）。
+
+    返回 ([总市值亿, 家数, 成交额亿], 5 档汇总)。
+    5 档汇总每档：[家数, 红盘率×10, 涨额比×10, 该档成交额亿]，整数存储省 payload。
+    分红率存 ×10 整数（45.3% → 453），页面 /10 还原，精度与页面显示一致（1 位小数）。
+    """
     tot = 0.0
     amt = 0.0
     n = 0
     bad = 0
+    bn = [0] * 5
+    bup = [0] * 5
+    bamt = [0.0] * 5
+    bupamt = [0.0] * 5
     with ThreadPoolExecutor(max_workers=6) as ex:
         for res in ex.map(one, range(1, PAGES + 1)):
             if res is None:
@@ -117,11 +144,39 @@ def snapshot():
                     amt += float(r.get('amount') or 0) / 1e8
                 except (TypeError, ValueError):
                     pass
+                # ---- 市值TRIN 5 档（与页面 cloudAgg 同口径：要有有效现价与昨收） ----
+                try:
+                    tr = float(r.get('trade'))
+                    pv = float(r.get('settlement'))
+                except (TypeError, ValueError):
+                    continue
+                if tr <= 0 or pv <= 0:
+                    continue
+                bi = band_of(v / 10000.0)
+                if bi < 0:
+                    continue
+                bn[bi] += 1
+                try:
+                    a = float(r.get('amount') or 0)
+                except (TypeError, ValueError):
+                    a = 0.0
+                ok = a > 0
+                if ok:
+                    bamt[bi] += a
+                if tr > pv:
+                    bup[bi] += 1
+                    if ok:
+                        bupamt[bi] += a
     if bad:
         raise RuntimeError('%d 页抓取失败，样本不完整不写入' % bad)
     if n < 3000:
         raise RuntimeError('只拿到 %d 只，样本不足（正常 5000+），不写入' % n)
-    return [round(tot, 2), n, round(amt, 2)]
+    bands = []
+    for i in range(5):
+        red10 = int(round(bup[i] / bn[i] * 1000)) if bn[i] else None
+        ab10 = int(round(bupamt[i] / bamt[i] * 1000)) if bamt[i] > 0 else None
+        bands.append([bn[i], red10, ab10, int(round(bamt[i] / 1e8))])
+    return [round(tot, 2), n, round(amt, 2)], bands
 
 
 def fail(msg, strict):
@@ -139,18 +194,66 @@ def trade_day():
     return time.strftime('%Y-%m-%d', time.gmtime(t - back * 86400))
 
 
+def hist_merge(url, tok, day, bands):
+    """把当日 5 档并入云端 cl:hist（先读后合并、只追加、同一天覆盖；读不到一个字都不写）。
+
+    行格式：[日期, [5档家数], [5档红盘率×10], [5档涨额比×10], [5档成交额亿]]
+    独立于 macro:mktcap 的写入口：任一键失败不影响另一个。
+    """
+    try:
+        cur = kv_get(url, tok, KEY_HIST)
+    except Exception as e:
+        print('cl:hist 读取失败，本轮不写：%s' % e, flush=True)
+        return None
+    rows = {}
+    for r in ((cur or {}).get('rows') or []):
+        if not r or not r[0]:
+            continue
+        d = str(r[0])[:10]
+        try:                                  # 清掉历史误记的周末点
+            if time.strptime(d, '%Y-%m-%d').tm_wday >= 5:
+                continue
+        except ValueError:
+            continue
+        rows[d] = r
+    before = len(rows)
+    rows[day] = [day, [b[0] for b in bands], [b[1] for b in bands],
+                 [b[2] for b in bands], [b[3] for b in bands]]
+    ks = sorted(rows)
+    out = {'v': 1, 'ts': int(time.time() * 1000), 'day': ks[-1],
+           'bands': [b[0] for b in BANDS],
+           'rows': [rows[k] for k in ks][-KEEP_HIST:]}
+    try:
+        kv_set(url, tok, out, KEY_HIST)
+    except Exception as e:
+        print('cl:hist 写入失败：%s' % e, flush=True)
+        return None
+    try:
+        back = kv_get(url, tok, KEY_HIST) or {}
+    except Exception:
+        back = {}
+    bd = back.get('rows') or []
+    return {'cloud_before': before, 'cloud_days': len(bd),
+            'first': bd[0][0] if bd else None, 'last': bd[-1][0] if bd else None}
+
+
 def main():
     dry = '--dry' in sys.argv
     strict = '--strict' in sys.argv
     day = trade_day()
     try:
-        row = snapshot()
+        row, bands = snapshot()
     except Exception as e:
         fail('snapshot failed: %s' % e, strict)
         return
     print('%s 总市值 %s 亿元 · %d 只 · 成交额 %s 亿元' % (day, row[0], row[1], row[2]), flush=True)
+    print('5 档：' + ' · '.join('%s %d家 红盘%s 涨额%s 额%s亿' % (
+        BANDS[i][0], bands[i][0],
+        ('%.1f%%' % (bands[i][1] / 10.0)) if bands[i][1] is not None else '—',
+        ('%.1f%%' % (bands[i][2] / 10.0)) if bands[i][2] is not None else '—',
+        bands[i][3]) for i in range(5)), flush=True)
     if dry:
-        print(json.dumps({'dry': True, 'row': row}, ensure_ascii=False))
+        print(json.dumps({'dry': True, 'row': row, 'bands': bands}, ensure_ascii=False))
         return
 
     url, tok = cred()
@@ -176,6 +279,7 @@ def main():
     mix[day] = [day] + row
     rows = [mix[k] for k in sorted(mix)][-KEEP:]
     out = {'v': 1, 'ts': int(time.time() * 1000), 'day': rows[-1][0], 'days': rows}
+    hs = hist_merge(url, tok, day, bands)     # 先写历史键：独立失败，不拖累主键
     kv_set(url, tok, out)
     try:
         back = kv_get(url, tok) or {}
@@ -184,7 +288,7 @@ def main():
     bd = back.get('days') or []
     print(json.dumps({'ok': True, 'cloud_before': before, 'cloud_days': len(bd),
                       'first': bd[0][0] if bd else None,
-                      'last': bd[-1][0] if bd else None}, ensure_ascii=False))
+                      'last': bd[-1][0] if bd else None, 'hist': hs}, ensure_ascii=False))
 
 
 if __name__ == '__main__':
