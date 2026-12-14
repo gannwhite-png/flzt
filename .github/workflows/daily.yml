@@ -325,6 +325,19 @@ jobs:
           D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
           python gen_macro_mktcap.py $D 2>&1 | tail -10
 
+      # v2.41：慢变量「房产」—— 70 个大中城市住宅销售价格指数（新房 / 二手 + 环比广度）。
+      # 统计局按月发布、次月中旬更新；脚本每次全量拉 27 页（500/页 = 13,300 行）重算，
+      # 先读后合并、抓残就拒写。放 main 批（15:15 北京）跟总市值一起跑，27 个轻请求不触发限流。
+      - name: 全国房产 macro:house
+        id: mhouse
+        if: steps.plan.outputs.breadth == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 12
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_macro_house.py $D 2>&1 | tail -10
+
       # v2.29：慢变量「DR007」与「CNH HIBOR」—— 页面已改为只读云端。
       # DR007 放 main 批（15:15 北京）：FDR007 当日 11:00 定盘，收盘前就能拿到当天值；
       # 香港 CNH HIBOR 同样上午发布，一并放 main 批。两者都是轻请求（1~5 次 GET）。
@@ -392,6 +405,7 @@ jobs:
           O_BREADTH: ${{ steps.breadth.outcome }}
           O_MPE: ${{ steps.mpe.outcome }}
           O_MMKT: ${{ steps.mmkt.outcome }}
+          O_MHOUSE: ${{ steps.mhouse.outcome }}
           O_MDR: ${{ steps.mdr.outcome }}
           O_MHIB: ${{ steps.mhib.outcome }}
           O_MGDP: ${{ steps.mgdp.outcome }}
@@ -416,6 +430,7 @@ jobs:
             echo "| 广度日档 \`breadth:latest\` | ${O_BREADTH:-skipped} |"
             echo "| 沪深300 PE \`macro:pe300\` | ${O_MPE:-skipped} |"
             echo "| 全A总市值 \`macro:mktcap\` | ${O_MMKT:-skipped} |"
+            echo "| 全国房产 \`macro:house\` | ${O_MHOUSE:-skipped} |"
             echo "| DR007 \`macro:dr007\` | ${O_MDR:-skipped} |"
             echo "| CNH HIBOR \`macro:hibor\` | ${O_MHIB:-skipped} |"
             echo "| GDP 季度 \`macro:gdp\` | ${O_MGDP:-skipped} |"
@@ -426,7 +441,7 @@ jobs:
           for kv in "margin:$O_MARGIN" "turn:$O_TURN" "basis:$O_BASIS" "pcr:$O_PCR" \
                     "etfturn:$O_ETFTURN" "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
                     "flowem:$O_FLOWEM" "rate:$O_RATE" "breadth:$O_BREADTH" \
-                    "mpe:$O_MPE" "mmkt:$O_MMKT" \
+                    "mpe:$O_MPE" "mmkt:$O_MMKT" "mhouse:$O_MHOUSE" \
                     "mdr:$O_MDR" "mhib:$O_MHIB" "mgdp:$O_MGDP" "mst:$O_MST"; do
             case "$kv" in
               *:failure) echo "FAIL $kv" ;;
