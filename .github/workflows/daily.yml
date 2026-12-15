@@ -313,6 +313,19 @@ jobs:
           D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
           python gen_macro_idxpe.py $D 2>&1 | tail -16
 
+      # v2.44：页面「预测」区块 —— 上证50 / 沪深300 / 中证1000 六因子分位合成 + T+1~T+5 条件分布。
+      # 读云端 basis:hist / rate:hist（所以放 late 批、在利率之后，用上当日收盘数据）+
+      # 新浪指数日线 / 东财两融 / 新浪标普500，写云端 pred:hist；页面只读云端并逐分钟刷新。
+      - name: 三指数多因子预测 pred:hist
+        id: pred
+        if: steps.plan.outputs.rate == '1'
+        continue-on-error: true
+        working-directory: engine
+        timeout-minutes: 15
+        run: |
+          D=""; [ "${{ steps.plan.outputs.dry }}" = "1" ] && D="--dry"
+          python gen_pred_hist.py $D 2>&1 | tail -12
+
       # v2.28：中变量「估值位置」的分子 —— 全A总市值，随 main 批（15:15 北京，收盘后）追加一条。
       # 与 breadth 同批：两处都是 56 页 hs_a 快照，串行跑不会互相限流。
       - name: 全A总市值 macro:mktcap
@@ -410,6 +423,7 @@ jobs:
           O_MHIB: ${{ steps.mhib.outcome }}
           O_MGDP: ${{ steps.mgdp.outcome }}
           O_MST: ${{ steps.mst.outcome }}
+          O_PRED: ${{ steps.pred.outcome }}
         run: |
           {
             echo ""
@@ -435,6 +449,7 @@ jobs:
             echo "| CNH HIBOR \`macro:hibor\` | ${O_MHIB:-skipped} |"
             echo "| GDP 季度 \`macro:gdp\` | ${O_MGDP:-skipped} |"
             echo "| 稳定资金 \`macro:stable\` | ${O_MST:-skipped} |"
+            echo "| 三指数预测 \`pred:hist\` | ${O_PRED:-skipped} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "--- 失败项 ---"
@@ -442,7 +457,7 @@ jobs:
                     "etfturn:$O_ETFTURN" "etf:$O_ETF" "sector:$O_SECTOR" "flowetf:$O_FLOWETF" \
                     "flowem:$O_FLOWEM" "rate:$O_RATE" "breadth:$O_BREADTH" \
                     "mpe:$O_MPE" "mmkt:$O_MMKT" "mhouse:$O_MHOUSE" \
-                    "mdr:$O_MDR" "mhib:$O_MHIB" "mgdp:$O_MGDP" "mst:$O_MST"; do
+                    "mdr:$O_MDR" "mhib:$O_MHIB" "mgdp:$O_MGDP" "mst:$O_MST" "pred:$O_PRED"; do
             case "$kv" in
               *:failure) echo "FAIL $kv" ;;
             esac
