@@ -20,6 +20,8 @@
 条件分布（页面右端 T+1~T+5 预测区）：
   找出历史综合分与当前相差 ≤ ±10 分（样本不足依次放宽 10/15/20/25/30）的交易日，
   统计其后 h=1..5 日指数涨跌的中位数路径与 25%/75% 分位，并给出 5 日胜率与全样本秩相关 IC。
+  v2.70：中位数 / 分位数统一走 quant() 线性插值（偶数样本取中间两数平均），
+  摘要与曲线同一口径；样本不足 15 天时 insufficient=true，胜率 / 中位 / 路径全部 null。
   **这是历史条件分布，不是价格预测**；窗口只有约 260 天（受 basis:hist 深度限制）。
 
 用法：
@@ -165,11 +167,24 @@ def rnd(v, n):
     return -x if neg else x
 
 
-def med(a):
+def quant(a, p):
+    """线性插值分位数（numpy 默认口径）：偶数样本中位数取中间两数平均。
+    摘要（med5/q25/q75）与曲线（path/lo/hi）必须全部走同一套算法，
+    否则同一批样本会出现「摘要显示 -1%、曲线显示 +1%」的分歧。"""
     if not a:
         return None
     s = sorted(a)
-    return s[len(s) // 2]
+    if len(s) == 1:
+        return s[0]
+    pos = p * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, lo + 1)
+    f = pos - lo
+    return s[lo] * (1 - f) + s[hi] * f
+
+
+def med(a):
+    return quant(a, 0.5)
 
 
 def rank(a):
@@ -178,6 +193,46 @@ def rank(a):
     for k, (_, i) in enumerate(idx):
         r[i] = k + 1
     return r
+
+
+def cond_stats(comp, px, n):
+    """按当前综合分 comp[n-1] 找相似历史情景，统计 T+1..T+5 条件分布。
+    中位数 / 分位数统一走 quant()；样本不足 15 天时 insufficient=True，
+    胜率 / 中位 / 25–75% / 路径全部 None（前端据此显示「暂无可靠统计」，
+    不画看起来精确的预测曲线）。"""
+    fwd5 = [((px[i + 5] / px[i] - 1) * 100) if (i + 5 < n and px[i] and px[i + 5]) else None
+            for i in range(n)]
+    s_now = comp[n - 1]
+    win = 10
+    sel = []
+    if s_now is not None:
+        for w in [10, 15, 20, 25, 30]:
+            sel = [i for i in range(120, n - 5) if comp[i] is not None and abs(comp[i] - s_now) <= w]
+            if len(sel) >= 15:
+                win = w
+                break
+            win = w
+    fr = sorted([fwd5[i] for i in sel if fwd5[i] is not None])
+    insufficient = len(fr) < 15
+    path, lo, hi = [], [], []
+    if not insufficient:
+        for h in range(1, 6):
+            arr = [((px[i + h] / px[i] - 1) * 100)
+                   for i in sel if (i + h < n and px[i] and px[i + h])]
+            path.append(quant(arr, 0.5))
+            lo.append(quant(arr, 0.25))
+            hi.append(quant(arr, 0.75))
+    else:
+        path, lo, hi = [None] * 5, [None] * 5, [None] * 5
+    win_rate = (sum(1 for v in fr if v > 0) / len(fr) * 100) if (fr and not insufficient) else None
+    return {
+        's_now': s_now, 'win': win, 'n': len(fr), 'fr': fr, 'insufficient': insufficient,
+        'winRate': win_rate,
+        'med5': quant(fr, 0.5) if not insufficient else None,
+        'q25': quant(fr, 0.25) if not insufficient else None,
+        'q75': quant(fr, 0.75) if not insufficient else None,
+        'path': path, 'lo': lo, 'hi': hi, 'fwd5': fwd5,
+    }
 
 
 def build():
@@ -321,32 +376,14 @@ def build():
             else:
                 comp.append(sum(vals) / 6.0)
 
-        fwd5 = [((px[i + 5] / px[i] - 1) * 100) if (i + 5 < n and px[i] and px[i + 5]) else None
-                for i in range(n)]
-        s_now = comp[n - 1]
-        win = 10
-        sel = []
-        for w in [10, 15, 20, 25, 30]:
-            sel = [i for i in range(120, n - 5) if comp[i] is not None and abs(comp[i] - s_now) <= w]
-            if len(sel) >= 15:
-                win = w
-                break
-            win = w
-        fr = sorted([fwd5[i] for i in sel if fwd5[i] is not None])
-
-        def q(p):
-            if not fr:
-                return None
-            return fr[min(len(fr) - 1, int(math.floor(p * (len(fr) - 1))))]
-
-        path, lo, hi = [], [], []
-        for h in range(1, 6):
-            arr = sorted([((px[i + h] / px[i] - 1) * 100)
-                          for i in sel if (i + h < n and px[i] and px[i + h])])
-            path.append(med(arr))
-            lo.append(arr[int(math.floor(len(arr) * 0.25))] if arr else None)
-            hi.append(arr[int(math.floor(len(arr) * 0.75))] if arr else None)
-        win_rate = (sum(1 for v in fr if v > 0) / len(fr) * 100) if fr else None
+        cs = cond_stats(comp, px, n)
+        s_now = cs['s_now']
+        win = cs['win']
+        fr = cs['fr']
+        insufficient = cs['insufficient']
+        win_rate = cs['winRate']
+        path, lo, hi = cs['path'], cs['lo'], cs['hi']
+        fwd5 = cs['fwd5']
 
         xs, ys = [], []
         for i in range(130, n - 5):
@@ -380,8 +417,9 @@ def build():
             'comp': [rnd(v, 1) for v in comp],
             'now': {
                 'comp': rnd(s_now, 1), 'win': win, 'n': len(fr),
+                'insufficient': insufficient,
                 'winRate': rnd(win_rate, 1),
-                'med5': rnd(q(0.5), 2), 'q25': rnd(q(0.25), 2), 'q75': rnd(q(0.75), 2),
+                'med5': rnd(cs['med5'], 2), 'q25': rnd(cs['q25'], 2), 'q75': rnd(cs['q75'], 2),
                 'path': [rnd(v, 2) for v in path],
                 'lo': [rnd(v, 2) for v in lo],
                 'hi': [rnd(v, 2) for v in hi],
